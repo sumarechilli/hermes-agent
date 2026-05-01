@@ -31,7 +31,7 @@ T = TypeVar("T")
 
 DEFAULT_DB_PATH = get_hermes_home() / "state.db"
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -88,6 +88,15 @@ CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source);
 CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, timestamp);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    session_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    content TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    sort_order INTEGER NOT NULL,
+    PRIMARY KEY (session_id, task_id)
+);
 """
 
 FTS_SQL = """
@@ -329,6 +338,22 @@ class SessionDB:
                     except sqlite3.OperationalError:
                         pass  # Column already exists
                 cursor.execute("UPDATE schema_version SET version = 6")
+            if current_version < 7:
+                # v7: add tasks table for persistent todo storage
+                try:
+                    cursor.execute(
+                        "CREATE TABLE IF NOT EXISTS tasks ("
+                        "session_id TEXT NOT NULL,"
+                        "task_id TEXT NOT NULL,"
+                        "content TEXT NOT NULL,"
+                        "status TEXT NOT NULL DEFAULT 'pending',"
+                        "sort_order INTEGER NOT NULL,"
+                        "PRIMARY KEY (session_id, task_id)"
+                        ")"
+                    )
+                except sqlite3.OperationalError:
+                    pass  # Table already exists
+                cursor.execute("UPDATE schema_version SET version = 7")
 
         # Unique title index — always ensure it exists (safe to run after migrations
         # since the title column is guaranteed to exist at this point)
@@ -1236,3 +1261,48 @@ class SessionDB:
             return len(session_ids)
 
         return self._execute_write(_do)
+
+    # =========================================================================
+    # Task / todo persistence
+    # =========================================================================
+
+    def save_tasks(self, session_id: str, todos: List[Dict]) -> None:
+        """Persist a list of todo items for a session.
+
+        Clears all existing tasks for the session, then inserts the new list
+        in order (using list index as sort_order).
+        """
+        def _do(conn):
+            conn.execute(
+                "DELETE FROM tasks WHERE session_id = ?",
+                (session_id,),
+            )
+            for idx, item in enumerate(todos):
+                conn.execute(
+                    "INSERT INTO tasks (session_id, task_id, content, status, sort_order) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        session_id,
+                        str(item.get("id", "")),
+                        str(item.get("content", "")),
+                        str(item.get("status", "pending")),
+                        idx,
+                    ),
+                )
+        self._execute_write(_do)
+
+    def load_tasks(self, session_id: str) -> List[Dict]:
+        """Load todo items for a session, ordered by sort_order.
+
+        Returns a list of dicts with keys: id, content, status.
+        """
+        with self._lock:
+            cursor = self._conn.execute(
+                "SELECT task_id, content, status FROM tasks "
+                "WHERE session_id = ? ORDER BY sort_order",
+                (session_id,),
+            )
+            return [
+                {"id": row["task_id"], "content": row["content"], "status": row["status"]}
+                for row in cursor.fetchall()
+            ]

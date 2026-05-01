@@ -24,16 +24,25 @@ VALID_STATUSES = {"pending", "in_progress", "completed", "cancelled"}
 
 class TodoStore:
     """
-    In-memory todo list. One instance per AIAgent (one per session).
+    Todo list with optional SQLite persistence. One instance per AIAgent (one per session).
 
     Items are ordered -- list position is priority. Each item has:
       - id: unique string identifier (agent-chosen)
       - content: task description
       - status: pending | in_progress | completed | cancelled
+
+    When a SessionDB is provided, reads/writes are persisted to SQLite so
+    todos survive agent restarts.  Without a DB, falls back to in-memory
+    only (backward-compatible).
     """
 
-    def __init__(self):
+    def __init__(self, session_id: str = None, db=None):
         self._items: List[Dict[str, str]] = []
+        self._session_id = session_id
+        self._db = db
+        # If DB is available, load persisted tasks on init
+        if self._db and self._session_id:
+            self._items = self._db.load_tasks(self._session_id)
 
     def write(self, todos: List[Dict[str, Any]], merge: bool = False) -> List[Dict[str, str]]:
         """
@@ -77,6 +86,9 @@ class TodoStore:
                     rebuilt.append(current)
                     seen.add(current["id"])
             self._items = rebuilt
+        # Persist to DB if available
+        if self._db and self._session_id:
+            self._db.save_tasks(self._session_id, self._items)
         return self.read()
 
     def read(self) -> List[Dict[str, str]]:
