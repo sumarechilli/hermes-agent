@@ -31,7 +31,7 @@ T = TypeVar("T")
 
 DEFAULT_DB_PATH = get_hermes_home() / "state.db"
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 8
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -88,6 +88,26 @@ CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source);
 CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, timestamp);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    session_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    content TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    sort_order INTEGER NOT NULL,
+    PRIMARY KEY (session_id, task_id)
+);
+
+CREATE TABLE IF NOT EXISTS mailboxes (
+    task_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    result TEXT,
+    timestamp REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_mailboxes_session ON mailboxes(session_id);
+CREATE INDEX IF NOT EXISTS idx_mailboxes_status ON mailboxes(status);
 """
 
 FTS_SQL = """
@@ -329,6 +349,51 @@ class SessionDB:
                     except sqlite3.OperationalError:
                         pass  # Column already exists
                 cursor.execute("UPDATE schema_version SET version = 6")
+            if current_version < 7:
+                # v7: add tasks table for persistent todo storage
+                try:
+                    cursor.execute(
+                        "CREATE TABLE IF NOT EXISTS tasks ("
+                        "session_id TEXT NOT NULL,"
+                        "task_id TEXT NOT NULL,"
+                        "content TEXT NOT NULL,"
+                        "status TEXT NOT NULL DEFAULT 'pending',"
+                        "sort_order INTEGER NOT NULL,"
+                        "PRIMARY KEY (session_id, task_id)"
+                        ")"
+                    )
+                except sqlite3.OperationalError:
+                    pass  # Table already exists
+                cursor.execute("UPDATE schema_version SET version = 7")
+            if current_version < 8:
+                # v8: add mailboxes table for async delegation results
+                try:
+                    cursor.execute(
+                        "CREATE TABLE IF NOT EXISTS mailboxes ("
+                        "task_id TEXT PRIMARY KEY,"
+                        "session_id TEXT NOT NULL,"
+                        "status TEXT NOT NULL DEFAULT 'running',"
+                        "result TEXT,"
+                        "timestamp REAL NOT NULL"
+                        ")"
+                    )
+                except sqlite3.OperationalError:
+                    pass  # Table already exists
+                try:
+                    cursor.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_mailboxes_session "
+                        "ON mailboxes(session_id)"
+                    )
+                except sqlite3.OperationalError:
+                    pass
+                try:
+                    cursor.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_mailboxes_status "
+                        "ON mailboxes(status)"
+                    )
+                except sqlite3.OperationalError:
+                    pass
+                cursor.execute("UPDATE schema_version SET version = 8")
 
         # Unique title index — always ensure it exists (safe to run after migrations
         # since the title column is guaranteed to exist at this point)
@@ -1236,3 +1301,105 @@ class SessionDB:
             return len(session_ids)
 
         return self._execute_write(_do)
+
+    # =========================================================================
+    # Task / todo persistence
+    # =========================================================================
+
+    def save_tasks(self, session_id: str, todos: List[Dict]) -> None:
+        """Persist a list of todo items for a session.
+
+        Clears all existing tasks for the session, then inserts the new list
+        in order (using list index as sort_order).
+        """
+        def _do(conn):
+            conn.execute(
+                "DELETE FROM tasks WHERE session_id = ?",
+                (session_id,),
+            )
+            for idx, item in enumerate(todos):
+                conn.execute(
+                    "INSERT INTO tasks (session_id, task_id, content, status, sort_order) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        session_id,
+                        str(item.get("id", "")),
+                        str(item.get("content", "")),
+                        str(item.get("status", "pending")),
+                        idx,
+                    ),
+                )
+        self._execute_write(_do)
+
+    def load_tasks(self, session_id: str) -> List[Dict]:
+        """Load todo items for a session, ordered by sort_order.
+
+        Returns a list of dicts with keys: id, content, status.
+        """
+        with self._lock:
+            cursor = self._conn.execute(
+                "SELECT task_id, content, status FROM tasks "
+                "WHERE session_id = ? ORDER BY sort_order",
+                (session_id,),
+            )
+            return [
+                {"id": row["task_id"], "content": row["content"], "status": row["status"]}
+                for row in cursor.fetchall()
+            ]
+
+    # =========================================================================
+    # Async delegation mailbox
+    # =========================================================================
+
+    def save_task_result(
+        self,
+        task_id: str,
+        session_id: str,
+        status: str,
+        result: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Save or update an async delegation task result.
+
+        Thread-safe via ``_execute_write``. The ``status`` should be one of:
+        'running', 'completed', 'failed'. When *result* is provided it is
+        JSON-serialized before storage.
+        """
+        result_json = json.dumps(result) if result is not None else None
+
+        def _do(conn):
+            conn.execute(
+                "INSERT INTO mailboxes (task_id, session_id, status, result, timestamp) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(task_id) DO UPDATE SET "
+                "status = excluded.status, "
+                "result = excluded.result, "
+                "timestamp = excluded.timestamp",
+                (task_id, session_id, status, result_json, time.time()),
+            )
+
+        self._execute_write(_do)
+
+    def get_task_status(self, task_id: str) -> Optional[Dict[str, Any]]:
+        """Look up the status and result of an async delegated task.
+
+        Returns a dict with keys: task_id, session_id, status, result (parsed
+        from JSON when present), timestamp. Returns None when the task_id is
+        not found.
+        """
+        with self._lock:
+            cursor = self._conn.execute(
+                "SELECT task_id, session_id, status, result, timestamp "
+                "FROM mailboxes WHERE task_id = ?",
+                (task_id,),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            return None
+        data = dict(row)
+        if data.get("result"):
+            try:
+                data["result"] = json.loads(data["result"])
+            except (json.JSONDecodeError, TypeError):
+                logger.warning("Failed to deserialize mailbox result for %s", task_id)
+                data["result"] = None
+        return data

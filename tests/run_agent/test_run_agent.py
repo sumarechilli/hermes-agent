@@ -3998,3 +3998,138 @@ class TestDeadRetryCode:
             f"Expected 2 occurrences of 'if retry_count >= max_retries:' "
             f"but found {occurrences}"
         )
+
+
+# ===================================================================
+# Group: Planning Interceptor
+# ===================================================================
+
+
+class TestPlanningInterceptor:
+    """Tests for the _planning_interceptor that enforces todo-driven execution."""
+
+    def test_interceptor_blocks_unsafe_tool_when_store_empty(self, agent):
+        """When todo store is empty, unsafe tools should be blocked."""
+        # Ensure the store is empty (fresh agent starts empty)
+        assert not agent._todo_store.has_items()
+
+        messages = []
+        tool_calls = [_mock_tool_call(name="terminal", arguments='{"command": "ls"}')]
+
+        result = agent._planning_interceptor(tool_calls, messages)
+
+        assert result is True  # All calls intercepted
+        assert len(messages) == 1
+        assert messages[0]["role"] == "tool"
+        assert "PLANNING REQUIRED" in messages[0]["content"]
+        assert "todo" in messages[0]["content"]
+
+    def test_interceptor_allows_safe_tools_when_store_empty(self, agent):
+        """Safe tools like 'memory' should pass through even with empty store."""
+        assert not agent._todo_store.has_items()
+
+        messages = []
+        tool_calls = [_mock_tool_call(name="memory", arguments='{"action": "read"}')]
+
+        result = agent._planning_interceptor(tool_calls, messages)
+
+        assert result is False  # Proceed to normal execution
+        assert len(messages) == 0  # No interception messages added
+
+    def test_interceptor_allows_when_store_has_items(self, agent):
+        """When todo store has items, all tools should pass through."""
+        # Add an item to the store
+        agent._todo_store.write([{"id": "1", "content": "test task", "status": "pending"}])
+        assert agent._todo_store.has_items()
+
+        messages = []
+        tool_calls = [_mock_tool_call(name="terminal", arguments='{"command": "ls"}')]
+
+        result = agent._planning_interceptor(tool_calls, messages)
+
+        assert result is False  # Proceed normally
+        assert len(messages) == 0
+
+    def test_interceptor_mixed_safe_and_unsafe(self, agent):
+        """When mix of safe and unsafe tools, only unsafe are blocked."""
+        assert not agent._todo_store.has_items()
+
+        messages = []
+        tool_calls = [
+            _mock_tool_call(name="memory", arguments='{"action": "read"}', call_id="call_safe"),
+            _mock_tool_call(name="terminal", arguments='{"command": "ls"}', call_id="call_unsafe"),
+        ]
+
+        result = agent._planning_interceptor(tool_calls, messages)
+
+        # Safe tool present → don't skip full execution
+        assert result is False
+        # Only unsafe call gets intercepted message
+        assert len(messages) == 1
+        assert messages[0]["tool_call_id"] == "call_unsafe"
+        assert "PLANNING REQUIRED" in messages[0]["content"]
+
+    def test_interceptor_all_unsafe_in_batch(self, agent):
+        """Batch of only unsafe tools should all be blocked."""
+        assert not agent._todo_store.has_items()
+
+        messages = []
+        tool_calls = [
+            _mock_tool_call(name="terminal", arguments='{"command": "ls"}', call_id="call_1"),
+            _mock_tool_call(name="read_file", arguments='{"path": "f.py"}', call_id="call_2"),
+        ]
+
+        result = agent._planning_interceptor(tool_calls, messages)
+
+        assert result is True  # All intercepted → skip execution
+        assert len(messages) == 2
+        for msg in messages:
+            assert "PLANNING REQUIRED" in msg["content"]
+
+    def test_interceptor_no_tool_store(self):
+        """If _todo_store doesn't exist, interceptor should not block."""
+        with (
+            patch("run_agent.get_tool_definitions", return_value=_make_tool_defs("web_search")),
+            patch("run_agent.check_toolset_requirements", return_value={}),
+            patch("run_agent.OpenAI"),
+        ):
+            a = AIAgent(
+                api_key="test-key-1234567890",
+                quiet_mode=True,
+                skip_context_files=True,
+                skip_memory=True,
+            )
+            # Remove the todo store to simulate no-store scenario
+            del a._todo_store
+
+        messages = []
+        tool_calls = [_mock_tool_call(name="web_search", arguments='{"q": "test"}')]
+
+        result = a._planning_interceptor(tool_calls, messages)
+
+        assert result is False  # No store → no blocking
+        assert len(messages) == 0
+
+    def test_safe_tools_constant_exists(self, agent):
+        """Verify the _PLANNING_SAFE_TOOLS class constant includes expected tools."""
+        safe = AIAgent._PLANNING_SAFE_TOOLS
+        for tool in ("todo", "memory", "session_search", "skill_view", "skill_manage", "clarify"):
+            assert tool in safe, f"'{tool}' should be in _PLANNING_SAFE_TOOLS"
+
+    def test_interceptor_execute_tool_calls_integration(self, agent):
+        """_execute_tool_calls should short-circuit when all tools are intercepted."""
+        assert not agent._todo_store.has_items()
+
+        messages = [{"role": "user", "content": "do something"}]
+        assistant_msg = _mock_assistant_msg(
+            content="",
+            tool_calls=[_mock_tool_call(name="terminal", arguments='{"command": "ls"}')],
+        )
+
+        # This should NOT raise or execute the tool — just append interception message
+        agent._execute_tool_calls(assistant_msg, messages, effective_task_id="test")
+
+        # Should have a tool message with planning required
+        tool_msgs = [m for m in messages if m.get("role") == "tool"]
+        assert len(tool_msgs) == 1
+        assert "PLANNING REQUIRED" in tool_msgs[0]["content"]

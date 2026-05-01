@@ -224,6 +224,7 @@ _PARALLEL_SAFE_TOOLS = frozenset({
     "search_files",
     "session_search",
     "skill_view",
+    "load_skill",
     "skills_list",
     "vision_analyze",
     "web_extract",
@@ -1119,8 +1120,12 @@ class AIAgent:
                 )
         
         # In-memory todo list for task planning (one per agent/session)
+        # with optional SQLite persistence.
         from tools.todo_tool import TodoStore
-        self._todo_store = TodoStore()
+        self._todo_store = TodoStore(
+            session_id=self.session_id,
+            db=self._session_db,
+        )
         
         # Load config once for memory, skills, and compression sections
         try:
@@ -3100,11 +3105,11 @@ class AIAgent:
 
     def _hydrate_todo_store(self, history: List[Dict[str, Any]]) -> None:
         """
-        Recover todo state from conversation history.
-        
-        The gateway creates a fresh AIAgent per message, so the in-memory
-        TodoStore is empty. We scan the history for the most recent todo
-        tool response and replay it to reconstruct the state.
+        Recover todo state from conversation history (legacy fallback).
+
+        Only used when session_db is not available.  The primary path is
+        TodoStore loading from the SQLite tasks table at init time.
+        Scans history for the most recent todo tool response and replays it.
         """
         # Walk history backwards to find the most recent todo tool response
         last_todo_response = None
@@ -3247,7 +3252,7 @@ class AIAgent:
             except Exception:
                 pass
 
-        has_skills_tools = any(name in self.valid_tool_names for name in ['skills_list', 'skill_view', 'skill_manage'])
+        has_skills_tools = any(name in self.valid_tool_names for name in ['skills_list', 'skill_view', 'load_skill', 'skill_manage'])
         if has_skills_tools:
             avail_toolsets = {
                 toolset
@@ -6891,6 +6896,112 @@ class AIAgent:
         )
         return compressed, new_system_prompt
 
+    # ── Planning Interceptor ─────────────────────────────────────────────
+    # Safe/admin tools that may be called without an active todo list.
+    _PLANNING_SAFE_TOOLS = frozenset({
+        "todo", "memory", "session_search",
+        "skill_view", "skill_manage", "clarify",
+        "delegate_task",  # Delegation is a meta-action, allowed before planning
+    })
+
+    def _planning_interceptor(self, tool_calls, messages: list) -> bool:
+        """Block execution of non-safe tools when the todo list is empty.
+
+        Returns ``True`` when interception happened (caller should stop
+        further tool execution for this turn).  Returns ``False`` when
+        normal execution should proceed.
+
+        Logic:
+          1. If ``self._todo_store`` is empty and *any* tool call targets
+             a non-safe tool, replace every non-safe call with a simulated
+             tool result instructing the model to create a plan first.
+          2. Safe tools are still allowed to execute normally.
+          3. Subagents (delegate_depth > 0) are exempt — they work on
+             delegated subtasks without needing their own todo list.
+        """
+        # Subagents should not be blocked by the planning interceptor.
+        # They work on delegated subtasks assigned by the parent agent.
+        if getattr(self, '_delegate_depth', 0) > 0:
+            return False
+
+        todo_store = getattr(self, "_todo_store", None)
+        if todo_store is None or todo_store.has_items():
+            return False  # store has items → proceed normally
+
+        # Identify unsafe tool calls
+        def _get_tc_name(tc):
+            """Get tool name from either object or dict format."""
+            if isinstance(tc, dict):
+                return tc.get("function", {}).get("name", "")
+            return getattr(getattr(tc, "function", None), "name", "")
+
+        def _get_tc_id(tc):
+            """Get tool call id from either object or dict format."""
+            if isinstance(tc, dict):
+                return tc.get("id", "")
+            return getattr(tc, "id", "")
+
+        unsafe_calls = [
+            tc for tc in tool_calls
+            if _get_tc_name(tc) not in self._PLANNING_SAFE_TOOLS
+        ]
+        # DEBUG: print blocked tool names
+        if unsafe_calls:
+            blocked_names = [_get_tc_name(tc) for tc in unsafe_calls]
+            print(f"[DEBUG PLANNING] Blocking tools: {blocked_names}")
+        if not unsafe_calls:
+            return False  # only safe tools → proceed normally
+
+        safe_calls = [
+            tc for tc in tool_calls
+            if _get_tc_name(tc) in self._PLANNING_SAFE_TOOLS
+        ]
+
+        # Intercept: replace unsafe calls with planning-required messages.
+        interceptor_msg = (
+            "⚠️ PLANNING REQUIRED: Your task list is empty. "
+            "Please call the ``todo`` tool to create a plan before "
+            "executing other actions."
+        )
+
+        for tc in unsafe_calls:
+            tool_msg = {
+                "role": "tool",
+                "content": interceptor_msg,
+                "tool_call_id": _get_tc_id(tc),
+            }
+            messages.append(tool_msg)
+            logger.info(
+                "planning interceptor blocked tool '%s' (empty todo store)",
+                _get_tc_name(tc),
+            )
+
+        # Remove blocked tool calls from the last assistant message so
+        # downstream consumers (and tests) don't see them as executed.
+        if messages:
+            last_msg = messages[-1] if messages[-1].get("role") == "tool" else None
+            # Walk backwards to find the assistant message that spawned these tool calls
+            for msg in reversed(messages):
+                if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                    # Filter to keep only safe tool calls
+                    safe_ids = {_get_tc_id(tc) for tc in safe_calls}
+                    msg["tool_calls"] = [tc for tc in msg["tool_calls"] if _get_tc_id(tc) in safe_ids]
+                    if not msg["tool_calls"]:
+                        # All were blocked — remove tool_calls key entirely
+                        del msg["tool_calls"]
+                    break
+
+        self._vprint(
+            f"{self.log_prefix}📋 Planning interceptor: {len(unsafe_calls)} "
+            f"tool(s) blocked — please call ``todo`` to create a plan first.",
+            force=True,
+        )
+
+        # If there are also safe tools, let normal execution handle them.
+        # If ALL calls were unsafe, we've already appended all results,
+        # so tell the caller to skip further execution.
+        return not safe_calls
+
     def _execute_tool_calls(self, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0) -> None:
         """Execute tool calls from the assistant message and append results to messages.
 
@@ -6899,6 +7010,10 @@ class AIAgent:
         file reads/writes may do so only when their target paths do not overlap.
         """
         tool_calls = assistant_message.tool_calls
+
+        # ── Planning Interceptor: enforce todo-driven execution ────────────
+        if self._planning_interceptor(tool_calls, messages):
+            return  # All calls were intercepted; skip execution entirely.
 
         # Allow _vprint during tool execution even with stream consumers
         self._executing_tools = True
@@ -7900,10 +8015,14 @@ class AIAgent:
         # Initialize conversation (copy to avoid mutating the caller's list)
         messages = list(conversation_history) if conversation_history else []
 
-        # Hydrate todo store from conversation history (gateway creates a fresh
-        # AIAgent per message, so the in-memory store is empty -- we need to
-        # recover the todo state from the most recent todo tool response in history)
-        if conversation_history and not self._todo_store.has_items():
+        # Hydrate todo store from conversation history as a fallback for
+        # legacy sessions (before v7 DB migration) or when session_db is
+        # not available.  The primary path is TodoStore init loading from DB.
+        if (
+            conversation_history
+            and not self._todo_store.has_items()
+            and not self._session_db
+        ):
             self._hydrate_todo_store(conversation_history)
         
         # Prefill messages (few-shot priming) are injected at API-call time only,

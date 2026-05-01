@@ -1314,6 +1314,40 @@ def skill_view(name: str, file_path: str = None, task_id: str = None) -> str:
         return tool_error(str(e), success=False)
 
 
+def load_skill(name: str) -> str:
+    """Load a skill's full instructions by name (progressive disclosure tier 2).
+
+    This is the simple Layer 2 loader: given a skill name from the system prompt
+    catalog, return its full SKILL.md content. The model calls this when a task
+    matches or is partially relevant to a listed skill.
+
+    For richer metadata (tags, linked files, readiness status), use skill_view().
+
+    Args:
+        name: Skill name as shown in the system prompt catalog or skills_list output.
+            For plugin-provided skills, use the qualified form 'plugin:skill'.
+
+    Returns:
+        JSON string with the skill's full content.
+    """
+    try:
+        raw = skill_view(name)
+        result = json.loads(raw)
+
+        if not result.get("success"):
+            return raw  # Pass through error response
+
+        return json.dumps(
+            {
+                "success": True,
+                "name": result.get("name", name),
+                "content": result.get("content", ""),
+                "description": result.get("description", ""),
+            },
+            ensure_ascii=False,
+        )
+    except Exception as e:
+        return tool_error(str(e), success=False)
 
 
 if __name__ == "__main__":
@@ -1365,7 +1399,7 @@ if __name__ == "__main__":
 
 SKILLS_LIST_SCHEMA = {
     "name": "skills_list",
-    "description": "List available skills (name + description). Use skill_view(name) to load full content.",
+    "description": "List available skills (name + description only — lightweight catalog). This is Layer 1 of progressive disclosure. Use load_skill(name) to load full skill content (Layer 2) when a task is relevant.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -1375,6 +1409,21 @@ SKILLS_LIST_SCHEMA = {
             }
         },
         "required": [],
+    },
+}
+
+LOAD_SKILL_SCHEMA = {
+    "name": "load_skill",
+    "description": "Load a skill's full SKILL.md content by name. Use this when a task matches or is partially relevant to a skill from the system prompt catalog. Returns the full skill instructions.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": "The skill name (as listed in the system prompt skills catalog or from skills_list). For plugin-provided skills, use the qualified form 'plugin:skill' (e.g. 'superpowers:writing-plans').",
+            },
+        },
+        "required": ["name"],
     },
 }
 
@@ -1403,6 +1452,16 @@ registry.register(
     schema=SKILLS_LIST_SCHEMA,
     handler=lambda args, **kw: skills_list(
         category=args.get("category"), task_id=kw.get("task_id")
+    ),
+    check_fn=check_skills_requirements,
+    emoji="📚",
+)
+registry.register(
+    name="load_skill",
+    toolset="skills",
+    schema=LOAD_SKILL_SCHEMA,
+    handler=lambda args, **kw: load_skill(
+        args.get("name", ""),
     ),
     check_fn=check_skills_requirements,
     emoji="📚",

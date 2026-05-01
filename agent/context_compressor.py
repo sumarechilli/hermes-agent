@@ -690,8 +690,7 @@ The user has requested that this compaction PRIORITISE preserving all informatio
             if not isinstance(content, str):
                 content = str(content) if content else ""
             summary = content.strip()
-            # Store for iterative updates on next compaction
-            self._previous_summary = summary
+            self._previous_summary = self._enforce_summary_hard_cap(summary)
             self._summary_failure_cooldown_until = 0.0
             self._summary_model_fallen_back = False
             return self._with_summary_prefix(summary)
@@ -744,7 +743,22 @@ The user has requested that this compaction PRIORITISE preserving all informatio
             return None
 
     @staticmethod
-    def _with_summary_prefix(summary: str) -> str:
+    def _enforce_summary_hard_cap(self, summary: str) -> str:
+        """Truncate summary if it exceeds the hard cap, to enable infinite sessions."""
+        cap = self.max_summary_tokens * _CHARS_PER_TOKEN
+        if len(summary) <= cap:
+            return summary
+        
+        # Truncate from the beginning (oldest part)
+        keep = summary[-int(cap * 0.9):]
+        # Find first newline to avoid cutting words
+        first_nl = keep.find("\n")
+        if first_nl > -1:
+            keep = keep[first_nl + 1:]
+        
+        return f"[Oldest context truncated to save space. Use session_search for details]\n{keep}"
+
+    def _with_summary_prefix(self, summary: str) -> List[Dict[str, Any]]:
         """Normalize summary text to the current compaction handoff format."""
         text = (summary or "").strip()
         for prefix in (LEGACY_SUMMARY_PREFIX, SUMMARY_PREFIX):
