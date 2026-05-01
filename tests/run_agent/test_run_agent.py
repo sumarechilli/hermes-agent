@@ -60,6 +60,7 @@ def agent():
             skip_memory=True,
         )
         a.client = MagicMock()
+        a._todo_store = None  # Disable planning interceptor for unit tests
         return a
 
 
@@ -81,6 +82,7 @@ def agent_with_memory_tool():
             skip_memory=True,
         )
         a.client = MagicMock()
+        a._todo_store = None  # Disable planning interceptor for unit tests
         return a
 
 
@@ -593,6 +595,12 @@ class TestInterrupt:
 
 
 class TestHydrateTodoStore:
+    @pytest.fixture(autouse=True)
+    def _setup_todo_store(self, agent):
+        """Ensure each test has a real TodoStore for hydration testing."""
+        from tools.todo_tool import TodoStore
+        agent._todo_store = TodoStore()
+
     def test_no_todo_in_history(self, agent):
         history = [
             {"role": "user", "content": "hello"},
@@ -1671,6 +1679,8 @@ class TestRunConversation:
         agent.tool_delay = 0
         agent.compression_enabled = False
         agent.save_trajectories = False
+        # Disable planning interceptor for unit tests
+        agent._todo_store = None
 
     def test_stop_finish_reason_returns_response(self, agent):
         self._setup_agent(agent)
@@ -2353,6 +2363,7 @@ class TestRetryExhaustion:
         agent.tool_delay = 0
         agent.compression_enabled = False
         agent.save_trajectories = False
+        agent._todo_store = None  # Disable planning interceptor
 
     @staticmethod
     def _make_fast_time_mock():
@@ -4007,6 +4018,12 @@ class TestDeadRetryCode:
 
 class TestPlanningInterceptor:
     """Tests for the _planning_interceptor that enforces todo-driven execution."""
+
+    @pytest.fixture(autouse=True)
+    def _setup_todo_store(self, agent):
+        """Ensure each test has a real TodoStore for interceptor testing."""
+        from tools.todo_tool import TodoStore
+        agent._todo_store = TodoStore()
 
     def test_interceptor_blocks_unsafe_tool_when_store_empty(self, agent):
         """When todo store is empty, unsafe tools should be blocked."""

@@ -1123,7 +1123,7 @@ class AIAgent:
         # with optional SQLite persistence.
         from tools.todo_tool import TodoStore
         self._todo_store = TodoStore(
-            session_id=self.session_id,
+            session_id=None,  # Use global partition for cross-session persistence
             db=self._session_db,
         )
         
@@ -8020,6 +8020,7 @@ class AIAgent:
         # not available.  The primary path is TodoStore init loading from DB.
         if (
             conversation_history
+            and getattr(self, '_todo_store', None)
             and not self._todo_store.has_items()
             and not self._session_db
         ):

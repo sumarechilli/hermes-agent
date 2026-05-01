@@ -47,9 +47,10 @@ class TodoStore:
         self._items: List[Dict[str, str]] = []
         self._session_id = session_id
         self._db = db
-        # If DB is available, load persisted tasks on init using global key
+        # Use provided session_id if available, otherwise use global persistence key
+        partition_key = session_id if session_id else self.GLOBAL_SESSION_KEY
         if self._db:
-            self._items = self._db.load_tasks(self.GLOBAL_SESSION_KEY)
+            self._items = self._db.load_tasks(partition_key)
 
     def write(self, todos: List[Dict[str, Any]], merge: bool = False) -> List[Dict[str, str]]:
         """
@@ -93,9 +94,10 @@ class TodoStore:
                     rebuilt.append(current)
                     seen.add(current["id"])
             self._items = rebuilt
-        # Persist to DB if available (use global key for cross-session persistence)
+        # Persist to DB if available
         if self._db:
-            self._db.save_tasks(self.GLOBAL_SESSION_KEY, self._items)
+            partition_key = self._session_id if self._session_id else self.GLOBAL_SESSION_KEY
+            self._db.save_tasks(partition_key, self._items)
         return self.read()
 
     def read(self) -> List[Dict[str, str]]:
