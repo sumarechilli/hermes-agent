@@ -409,6 +409,17 @@ def _run_single_child(
     """
     child_start = time.monotonic()
 
+    # Auto-Sandbox: Create isolated workdir for this subagent.
+    from hermes_constants import get_hermes_home
+    task_id = getattr(child, "session_id", f"task-{task_index}-{int(time.time())}")
+    sandbox_dir = get_hermes_home() / "sandboxes" / task_id
+    sandbox_dir.mkdir(parents=True, exist_ok=True)
+    
+    # Inject TERMINAL_CWD so terminal_tool defaults to this directory
+    prev_cwd = os.environ.get("TERMINAL_CWD")
+    os.environ["TERMINAL_CWD"] = str(sandbox_dir)
+    logger.info("Subagent %d sandbox: %s", task_index, sandbox_dir)
+
     # Get the progress callback from the child agent
     child_progress_cb = getattr(child, 'tool_progress_callback', None)
 
@@ -479,6 +490,12 @@ def _run_single_child(
                 logger.debug("Progress callback flush failed: %s", e)
 
         duration = round(time.monotonic() - child_start, 2)
+
+        # Restore TERMINAL_CWD to previous value
+        if prev_cwd is not None:
+            os.environ["TERMINAL_CWD"] = prev_cwd
+        else:
+            os.environ.pop("TERMINAL_CWD", None)
 
         summary = result.get("final_response") or ""
         completed = result.get("completed", False)
@@ -578,6 +595,12 @@ def _run_single_child(
         }
 
     finally:
+        # Restore TERMINAL_CWD to previous value
+        if prev_cwd is not None:
+            os.environ["TERMINAL_CWD"] = prev_cwd
+        else:
+            os.environ.pop("TERMINAL_CWD", None)
+
         # Stop the heartbeat thread so it doesn't keep touching parent activity
         # after the child has finished (or failed).
         _heartbeat_stop.set()
