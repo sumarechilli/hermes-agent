@@ -658,6 +658,7 @@ class AIAgent:
         self.quiet_mode = quiet_mode
         self.ephemeral_system_prompt = ephemeral_system_prompt
         self.platform = platform  # "cli", "telegram", "discord", "whatsapp", etc.
+        self._plan_review_mode = False  # If True, block execution until user approves plan
         self._user_id = user_id  # Platform user identifier (gateway sessions)
         # Pluggable print function — CLI replaces this with _cprint so that
         # raw ANSI status lines are routed through prompt_toolkit's renderer
@@ -6924,6 +6925,48 @@ class AIAgent:
         if getattr(self, '_delegate_depth', 0) > 0:
             return False
 
+        # Plan Review Mode: If active, block execution tools until user approves.
+        # 'todo' and safe tools are allowed.
+        if getattr(self, '_plan_review_mode', False):
+            def _get_tc_name(tc):
+                if isinstance(tc, dict):
+                    return tc.get("function", {}).get("name", "")
+                return getattr(getattr(tc, "function", None), "name", "")
+            
+            def _get_tc_id(tc):
+                if isinstance(tc, dict):
+                    return tc.get("id", "")
+                return getattr(tc, "id", "")
+
+            allowed_tools = self._PLANNING_SAFE_TOOLS | {"todo"}
+            execution_calls = [tc for tc in tool_calls if _get_tc_name(tc) not in allowed_tools]
+            safe_calls = [tc for tc in tool_calls if _get_tc_name(tc) in allowed_tools]
+            
+            if execution_calls:
+                # Block execution tools in review mode
+                
+                # Create fake tool results for blocked calls
+                todo_list_preview = ""
+                if getattr(self, '_todo_store', None) and self._todo_store.has_items():
+                    todo_list_preview = "\n\nCurrent Plan:\n" + self._todo_store.format_for_injection()
+
+                for tc in execution_calls:
+                    tc_id = _get_tc_id(tc)
+                    messages.append({
+                        "role": "tool",
+                        "content": f"⏸️ PLAN REVIEW: Plan Review Mode is active. "
+                                   f"Do not execute tools yet. Please present the plan to the user "
+                                   f"and wait for their approval.{todo_list_preview}",
+                        "tool_call_id": tc_id,
+                    })
+                
+                # Filter out execution calls from the list so they aren't executed
+                del tool_calls[:]
+                tool_calls.extend(safe_calls)
+                
+                # If no calls remain, stop execution entirely
+                return len(tool_calls) == 0
+
         todo_store = getattr(self, "_todo_store", None)
         if todo_store is None or todo_store.has_items():
             return False  # store has items → proceed normally
@@ -6945,10 +6988,6 @@ class AIAgent:
             tc for tc in tool_calls
             if _get_tc_name(tc) not in self._PLANNING_SAFE_TOOLS
         ]
-        # DEBUG: print blocked tool names
-        if unsafe_calls:
-            blocked_names = [_get_tc_name(tc) for tc in unsafe_calls]
-            print(f"[DEBUG PLANNING] Blocking tools: {blocked_names}")
         if not unsafe_calls:
             return False  # only safe tools → proceed normally
 
@@ -7957,6 +7996,18 @@ class AIAgent:
             user_message = _sanitize_surrogates(user_message)
         if isinstance(persist_user_message, str):
             persist_user_message = _sanitize_surrogates(persist_user_message)
+
+        # Plan Review Mode: Detect user intent to review plan before execution
+        if user_message and isinstance(user_message, str):
+            msg_lower = user_message.lower()
+            # Trigger keywords
+            if any(k in msg_lower for k in ["详细规划", "先做 plan", "先规划", "plan approval", "plan 给我看"]):
+                self._plan_review_mode = True
+                logger.info("Plan Review Mode ACTIVATED by user message")
+            # Approval keywords
+            if self._plan_review_mode and any(k in msg_lower for k in ["确认", "通过", "没问题", "执行吧", "approve", "confirmed"]):
+                self._plan_review_mode = False
+                logger.info("Plan Review Mode DEACTIVATED (Approved)")
 
         # Store stream callback for _interruptible_api_call to pick up
         self._stream_callback = stream_callback
