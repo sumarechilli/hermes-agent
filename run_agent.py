@@ -6906,18 +6906,19 @@ class AIAgent:
     })
 
     def _planning_interceptor(self, tool_calls, messages: list) -> bool:
-        """Block execution of non-safe tools when the todo list is empty.
+        """Block execution of non-safe tools when the todo list is empty or in review mode.
 
         Returns ``True`` when interception happened (caller should stop
         further tool execution for this turn).  Returns ``False`` when
         normal execution should proceed.
 
         Logic:
-          1. If ``self._todo_store`` is empty and *any* tool call targets
+          1. Plan Review Mode: If active, block execution tools until user approves.
+          2. If ``self._todo_store`` is empty and *any* tool call targets
              a non-safe tool, replace every non-safe call with a simulated
              tool result instructing the model to create a plan first.
-          2. Safe tools are still allowed to execute normally.
-          3. Subagents (delegate_depth > 0) are exempt — they work on
+          3. Safe tools are still allowed to execute normally.
+          4. Subagents (delegate_depth > 0) are exempt — they work on
              delegated subtasks without needing their own todo list.
         """
         # Subagents should not be blocked by the planning interceptor.
@@ -6925,8 +6926,7 @@ class AIAgent:
         if getattr(self, '_delegate_depth', 0) > 0:
             return False
 
-        # Plan Review Mode: If active, block execution tools until user approves.
-        # 'todo' and safe tools are allowed.
+        # ── Plan Review Mode Interceptor ──────────────────────────────────
         if getattr(self, '_plan_review_mode', False):
             def _get_tc_name(tc):
                 if isinstance(tc, dict):
@@ -6943,30 +6943,35 @@ class AIAgent:
             safe_calls = [tc for tc in tool_calls if _get_tc_name(tc) in allowed_tools]
             
             if execution_calls:
-                # Block execution tools in review mode
-                
-                # Create fake tool results for blocked calls
-                todo_list_preview = ""
+                # Block execution tools in review mode and inform LLM
+                todo_preview = ""
                 if getattr(self, '_todo_store', None) and self._todo_store.has_items():
-                    todo_list_preview = "\n\nCurrent Plan:\n" + self._todo_store.format_for_injection()
+                    todo_preview = "\n\nCurrent Plan:\n" + self._todo_store.format_for_injection()
 
                 for tc in execution_calls:
                     tc_id = _get_tc_id(tc)
                     messages.append({
                         "role": "tool",
-                        "content": f"⏸️ PLAN REVIEW: Plan Review Mode is active. "
-                                   f"Do not execute tools yet. Please present the plan to the user "
-                                   f"and wait for their approval.{todo_list_preview}",
+                        "content": f"⏸️ MODE 1: PLAN REVIEW ACTIVE. "
+                                   f"The plan is ready for your approval. Do NOT execute tools yet.\n"
+                                   f"Please present the plan to the user and ask for confirmation.{todo_preview}",
                         "tool_call_id": tc_id,
                     })
                 
-                # Filter out execution calls from the list so they aren't executed
-                del tool_calls[:]
-                tool_calls.extend(safe_calls)
-                
-                # If no calls remain, stop execution entirely
-                return len(tool_calls) == 0
+                # Remove blocked calls from assistant message
+                if messages:
+                    for msg in reversed(messages):
+                        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                            safe_ids = {_get_tc_id(tc) for tc in safe_calls}
+                            msg["tool_calls"] = [tc for tc in msg["tool_calls"] if _get_tc_id(tc) in safe_ids]
+                            if not msg["tool_calls"]:
+                                del msg["tool_calls"]
+                            break
 
+                self._vprint(f"{self.log_prefix}⏸️ Plan Review: Execution blocked, waiting for user approval.", force=True)
+                return not safe_calls  # Skip if no safe calls remain
+
+        # ── Standard Planning Interceptor (Empty Todo) ────────────────────
         todo_store = getattr(self, "_todo_store", None)
         if todo_store is None or todo_store.has_items():
             return False  # store has items → proceed normally
@@ -7687,8 +7692,16 @@ class AIAgent:
 
             if self.tool_progress_callback:
                 try:
+                    # Enhanced progress reporting with Todo step tracking
+                    progress_text = f"{function_name}"
+                    if getattr(self, '_todo_store', None) and self._todo_store.has_items():
+                        items = self._todo_store.read()
+                        completed = sum(1 for i in items if i.get('status') in ('completed', 'cancelled'))
+                        total = len(items)
+                        progress_text = f"Step {completed}/{total} completed: {function_name}"
+                    
                     self.tool_progress_callback(
-                        "tool.completed", function_name, None, None,
+                        "tool.completed", function_name, progress_text, None,
                         duration=tool_duration, is_error=_is_error_result,
                     )
                 except Exception as cb_err:
