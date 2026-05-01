@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 import os
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional
 
@@ -651,6 +652,7 @@ def delegate_task(
     max_iterations: Optional[int] = None,
     acp_command: Optional[str] = None,
     acp_args: Optional[List[str]] = None,
+    mode: Optional[str] = None,
     parent_agent=None,
 ) -> str:
     """
@@ -660,7 +662,13 @@ def delegate_task(
       - Single: provide goal (+ optional context, toolsets)
       - Batch:  provide tasks array [{goal, context, toolsets}, ...]
 
-    Returns JSON with results array, one entry per task.
+    Modes:
+      - mode=None or mode='sync' (default): Blocking -- waits for all children
+        to complete and returns results.
+      - mode='async': Non-blocking -- spawns children in background threads
+        and immediately returns task_id(s). Use check_task() to poll results.
+
+    Returns JSON with results array (sync) or task_id info (async).
     """
     if parent_agent is None:
         return tool_error("delegate_task requires a parent agent context.")
@@ -715,6 +723,99 @@ def delegate_task(
         if not task.get("goal", "").strip():
             return tool_error(f"Task {i} is missing a 'goal'.")
 
+    # ── Async mode: spawn background threads, return task_ids immediately ──
+    if mode == "async":
+        session_db = getattr(parent_agent, "_session_db", None)
+        parent_session_id = getattr(parent_agent, "session_id", "")
+
+        # Save parent tool names before building children
+        import model_tools as _model_tools_async
+        _parent_tool_names_async = list(_model_tools_async._last_resolved_tool_names)
+
+        task_ids = []
+        async_errors = []
+        for i, t in enumerate(task_list):
+            task_id = f"async-{uuid.uuid4().hex[:12]}"
+            task_ids.append(task_id)
+
+            # Write initial 'running' status to mailbox
+            if session_db:
+                try:
+                    session_db.save_task_result(
+                        task_id=task_id,
+                        session_id=parent_session_id,
+                        status="running",
+                        result={"goal": t["goal"]},
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to write initial mailbox entry: %s", exc)
+
+            # Build child agent
+            try:
+                child = _build_child_agent(
+                    task_index=i, goal=t["goal"], context=t.get("context"),
+                    toolsets=t.get("toolsets") or toolsets, model=creds["model"],
+                    max_iterations=effective_max_iter, parent_agent=parent_agent,
+                    override_provider=creds["provider"], override_base_url=creds["base_url"],
+                    override_api_key=creds["api_key"],
+                    override_api_mode=creds["api_mode"],
+                    override_acp_command=t.get("acp_command") or acp_command,
+                    override_acp_args=t.get("acp_args") or acp_args,
+                )
+                child._delegate_saved_tool_names = _parent_tool_names_async
+            except Exception as exc:
+                async_errors.append({"task_id": task_id, "error": str(exc)})
+                continue
+
+            # Spawn daemon thread
+            def _async_runner(_tid=task_id, _idx=i, _t=t, _child=child, _db=session_db, _sid=parent_session_id):
+                """Background thread wrapper for async delegation."""
+                try:
+                    result = _run_single_child(_idx, _t["goal"], _child, parent_agent)
+                    status = result.get("status", "failed")
+                    if _db:
+                        try:
+                            _db.save_task_result(
+                                task_id=_tid,
+                                session_id=_sid,
+                                status=status,
+                                result=result,
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "Failed to save async result for %s: %s", _tid, exc
+                            )
+                except Exception as exc:
+                    logger.exception("Async delegation thread failed for %s", _tid)
+                    if _db:
+                        try:
+                            _db.save_task_result(
+                                task_id=_tid,
+                                session_id=_sid,
+                                status="failed",
+                                result={"error": str(exc)},
+                            )
+                        except Exception:
+                            pass
+
+            t = threading.Thread(target=_async_runner, daemon=True)
+            t.start()
+
+        if async_errors:
+            return json.dumps({
+                "status": "partial",
+                "task_ids": task_ids,
+                "message": "Task(s) delegated asynchronously.",
+                "errors": async_errors,
+            })
+
+        return json.dumps({
+            "task_ids": task_ids if len(task_ids) > 1 else task_ids[0],
+            "status": "running",
+            "message": "Task(s) delegated asynchronously. Use check_task to poll results.",
+        })
+
+    # ── Sync mode (default): blocking execution ──
     overall_start = time.monotonic()
     results = []
 
@@ -995,10 +1096,17 @@ DELEGATE_TASK_SCHEMA = {
         "1. Single task: provide 'goal' (+ optional context, toolsets)\n"
         "2. Batch (parallel): provide 'tasks' array with up to 3 items. "
         "All run concurrently and results are returned together.\n\n"
+        "EXECUTION MODES:\n"
+        "- Default (mode omitted or 'sync'): Blocking -- waits for all subagents "
+        "to finish and returns results.\n"
+        "- mode='async': Non-blocking -- immediately returns task_id(s). "
+        "Use check_task(task_id) to poll for results. "
+        "The parent agent can continue other work while subagents run.\n\n"
         "WHEN TO USE delegate_task:\n"
         "- Reasoning-heavy subtasks (debugging, code review, research synthesis)\n"
         "- Tasks that would flood your context with intermediate data\n"
-        "- Parallel independent workstreams (research A and B simultaneously)\n\n"
+        "- Parallel independent workstreams (research A and B simultaneously)\n"
+        "- Long-running tasks where you want to interleave other work (async mode)\n\n"
         "WHEN NOT TO USE (use these instead):\n"
         "- Mechanical multi-step work with no reasoning needed -> use execute_code\n"
         "- Single tool call -> just call the tool directly\n"
@@ -1099,8 +1207,93 @@ DELEGATE_TASK_SCHEMA = {
                     "Only used when acp_command is set. Example: ['--acp', '--stdio', '--model', 'claude-opus-4-6']"
                 ),
             },
+            "mode": {
+                "type": "string",
+                "enum": ["sync", "async"],
+                "description": (
+                    "Execution mode. 'sync' (default): blocking — waits for subagent(s) to complete and returns results. "
+                    "'async': non-blocking — returns immediately with task_id(s). "
+                    "Use check_task(task_id) to poll for results. "
+                    "Use async mode when the parent agent needs to continue other work while subagents run in parallel."
+                ),
+            },
         },
         "required": [],
+    },
+}
+
+
+def check_task(task_id: str, parent_agent=None) -> str:
+    """Check the status of an asynchronously delegated task.
+
+    Queries the SessionDB mailbox for the given task_id.
+    Returns the result if completed, status if still running, or an error.
+    """
+    if parent_agent is None:
+        return tool_error("check_task requires a parent agent context.")
+
+    session_db = getattr(parent_agent, "_session_db", None)
+    if session_db is None:
+        return tool_error("No session database available. Was the agent started with session_db?")
+
+    entry = session_db.get_task_status(task_id)
+    if entry is None:
+        return tool_error(f"Task '{task_id}' not found. It may have expired or was never created.")
+
+    status = entry.get("status", "unknown")
+    result = entry.get("result")
+    timestamp = entry.get("timestamp", 0)
+
+    if status == "completed":
+        return json.dumps({
+            "task_id": task_id,
+            "status": "completed",
+            "result": result,
+            "timestamp": timestamp,
+        }, ensure_ascii=False)
+    elif status == "failed":
+        return json.dumps({
+            "task_id": task_id,
+            "status": "failed",
+            "result": result,
+            "timestamp": timestamp,
+        }, ensure_ascii=False)
+    elif status == "running":
+        elapsed = round(time.time() - timestamp, 1) if timestamp else None
+        return json.dumps({
+            "task_id": task_id,
+            "status": "running",
+            "message": "Task is still running.",
+            "elapsed_seconds": elapsed,
+        }, ensure_ascii=False)
+    else:
+        return json.dumps({
+            "task_id": task_id,
+            "status": status,
+            "timestamp": timestamp,
+        }, ensure_ascii=False)
+
+
+CHECK_TASK_SCHEMA = {
+    "name": "check_task",
+    "description": (
+        "Check the status of an asynchronously delegated task. "
+        "Use this after calling delegate_task with mode='async' to poll for results. "
+        "Returns the full result if the task has completed, or a 'running' status "
+        "if the subagent is still working."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "task_id": {
+                "type": "string",
+                "description": (
+                    "The task_id returned by delegate_task when called with mode='async'. "
+                    "Example: 'async-a1b2c3d4e5f6'"
+                ),
+            },
+        },
+        "required": ["task_id"],
     },
 }
 
@@ -1120,7 +1313,19 @@ registry.register(
         max_iterations=args.get("max_iterations"),
         acp_command=args.get("acp_command"),
         acp_args=args.get("acp_args"),
+        mode=args.get("mode"),
         parent_agent=kw.get("parent_agent")),
     check_fn=check_delegate_requirements,
     emoji="🔀",
+)
+
+registry.register(
+    name="check_task",
+    toolset="delegation",
+    schema=CHECK_TASK_SCHEMA,
+    handler=lambda args, **kw: check_task(
+        task_id=args.get("task_id"),
+        parent_agent=kw.get("parent_agent")),
+    check_fn=check_delegate_requirements,
+    emoji="📋",
 )
