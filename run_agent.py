@@ -6901,6 +6901,7 @@ class AIAgent:
     _PLANNING_SAFE_TOOLS = frozenset({
         "todo", "memory", "session_search",
         "skill_view", "skill_manage", "clarify",
+        "delegate_task",  # Delegation is a meta-action, allowed before planning
     })
 
     def _planning_interceptor(self, tool_calls, messages: list) -> bool:
@@ -6915,22 +6916,45 @@ class AIAgent:
              a non-safe tool, replace every non-safe call with a simulated
              tool result instructing the model to create a plan first.
           2. Safe tools are still allowed to execute normally.
+          3. Subagents (delegate_depth > 0) are exempt — they work on
+             delegated subtasks without needing their own todo list.
         """
+        # Subagents should not be blocked by the planning interceptor.
+        # They work on delegated subtasks assigned by the parent agent.
+        if getattr(self, '_delegate_depth', 0) > 0:
+            return False
+
         todo_store = getattr(self, "_todo_store", None)
         if todo_store is None or todo_store.has_items():
             return False  # store has items → proceed normally
 
         # Identify unsafe tool calls
+        def _get_tc_name(tc):
+            """Get tool name from either object or dict format."""
+            if isinstance(tc, dict):
+                return tc.get("function", {}).get("name", "")
+            return getattr(getattr(tc, "function", None), "name", "")
+
+        def _get_tc_id(tc):
+            """Get tool call id from either object or dict format."""
+            if isinstance(tc, dict):
+                return tc.get("id", "")
+            return getattr(tc, "id", "")
+
         unsafe_calls = [
             tc for tc in tool_calls
-            if tc.function.name not in self._PLANNING_SAFE_TOOLS
+            if _get_tc_name(tc) not in self._PLANNING_SAFE_TOOLS
         ]
+        # DEBUG: print blocked tool names
+        if unsafe_calls:
+            blocked_names = [_get_tc_name(tc) for tc in unsafe_calls]
+            print(f"[DEBUG PLANNING] Blocking tools: {blocked_names}")
         if not unsafe_calls:
             return False  # only safe tools → proceed normally
 
         safe_calls = [
             tc for tc in tool_calls
-            if tc.function.name in self._PLANNING_SAFE_TOOLS
+            if _get_tc_name(tc) in self._PLANNING_SAFE_TOOLS
         ]
 
         # Intercept: replace unsafe calls with planning-required messages.
@@ -6944,13 +6968,28 @@ class AIAgent:
             tool_msg = {
                 "role": "tool",
                 "content": interceptor_msg,
-                "tool_call_id": tc.id,
+                "tool_call_id": _get_tc_id(tc),
             }
             messages.append(tool_msg)
             logger.info(
                 "planning interceptor blocked tool '%s' (empty todo store)",
-                tc.function.name,
+                _get_tc_name(tc),
             )
+
+        # Remove blocked tool calls from the last assistant message so
+        # downstream consumers (and tests) don't see them as executed.
+        if messages:
+            last_msg = messages[-1] if messages[-1].get("role") == "tool" else None
+            # Walk backwards to find the assistant message that spawned these tool calls
+            for msg in reversed(messages):
+                if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                    # Filter to keep only safe tool calls
+                    safe_ids = {_get_tc_id(tc) for tc in safe_calls}
+                    msg["tool_calls"] = [tc for tc in msg["tool_calls"] if _get_tc_id(tc) in safe_ids]
+                    if not msg["tool_calls"]:
+                        # All were blocked — remove tool_calls key entirely
+                        del msg["tool_calls"]
+                    break
 
         self._vprint(
             f"{self.log_prefix}📋 Planning interceptor: {len(unsafe_calls)} "

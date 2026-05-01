@@ -291,7 +291,11 @@ def _build_child_agent(
     else:
         child_toolsets = _strip_blocked_tools(DEFAULT_TOOLSETS)
 
-    workspace_hint = _resolve_workspace_hint(parent_agent)
+    # Ensure subagents have 'todo' tool to satisfy system prompt planning requirement
+    if "todo" not in child_toolsets:
+        child_toolsets.append("todo")
+
+    workspace_hint = None  # Don't pass parent's workspace; use sandbox
     child_prompt = _build_child_system_prompt(goal, context, workspace_path=workspace_hint)
     # Extract parent's API key so subagents inherit auth (e.g. Nous Portal).
     parent_api_key = getattr(parent_agent, "api_key", None)
@@ -412,14 +416,38 @@ def _run_single_child(
 
     # Auto-Sandbox: Create isolated workdir for this subagent.
     from hermes_constants import get_hermes_home
+    from tools.terminal_tool import terminal_tool as run_terminal
     task_id = getattr(child, "session_id", f"task-{task_index}-{int(time.time())}")
     sandbox_dir = get_hermes_home() / "sandboxes" / task_id
-    sandbox_dir.mkdir(parents=True, exist_ok=True)
     
     # Inject TERMINAL_CWD so terminal_tool defaults to this directory
     prev_cwd = os.environ.get("TERMINAL_CWD")
+    
+    # Create sandbox: try git worktree first for physical isolation, fallback to plain mkdir
+    if not sandbox_dir.exists():
+        # Check if we are in a git repo
+        try:
+            root_result = run_terminal("git rev-parse --show-toplevel", timeout=5)
+            if root_result['exit_code'] == 0:
+                # Create worktree with a new branch based on HEAD
+                branch_name = f"worktree/{task_id.replace('.', '_').replace('@', '_')}"
+                wt_result = run_terminal(
+                    f'git worktree add -b {branch_name} "{sandbox_dir}" HEAD',
+                    timeout=30
+                )
+                if wt_result['exit_code'] == 0:
+                    logger.info("Subagent %d sandbox created via git worktree: %s", task_index, sandbox_dir)
+                else:
+                    sandbox_dir.mkdir(parents=True, exist_ok=True)
+                    logger.info("Subagent %d sandbox created via mkdir (worktree fallback): %s", task_index, sandbox_dir)
+            else:
+                sandbox_dir.mkdir(parents=True, exist_ok=True)
+                logger.info("Subagent %d sandbox created via mkdir (not a git repo): %s", task_index, sandbox_dir)
+        except Exception:
+            sandbox_dir.mkdir(parents=True, exist_ok=True)
+            logger.info("Subagent %d sandbox created via mkdir (exception fallback): %s", task_index, sandbox_dir)
+    
     os.environ["TERMINAL_CWD"] = str(sandbox_dir)
-    logger.info("Subagent %d sandbox: %s", task_index, sandbox_dir)
 
     # Get the progress callback from the child agent
     child_progress_cb = getattr(child, 'tool_progress_callback', None)

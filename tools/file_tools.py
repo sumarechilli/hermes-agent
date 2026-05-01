@@ -279,9 +279,31 @@ def clear_file_ops_cache(task_id: str = None):
             _file_ops_cache.clear()
 
 
+def _resolve_sandbox_path(path: str) -> str:
+    """Resolve a file path against TERMINAL_CWD if it's relative.
+
+    Subagents run in sandboxes with TERMINAL_CWD set to their sandbox
+    directory.  When they write to "test.txt", it should go into the
+    sandbox, not the process CWD.
+
+    - If path is absolute, return as-is.
+    - If path is relative and TERMINAL_CWD is set, join with TERMINAL_CWD.
+    - Otherwise return path unchanged.
+    """
+    if os.path.isabs(path):
+        return path
+    sandbox_dir = os.environ.get('TERMINAL_CWD')
+    if sandbox_dir:
+        return os.path.join(sandbox_dir, path)
+    return path
+
+
 def read_file_tool(path: str, offset: int = 1, limit: int = 500, task_id: str = "default") -> str:
     """Read a file with pagination and line numbers."""
     try:
+        # Resolve relative paths against TERMINAL_CWD (sandbox support)
+        path = _resolve_sandbox_path(path)
+
         # ── Device path guard ─────────────────────────────────────────
         # Block paths that would hang the process (infinite output,
         # blocking on input).  Pure path check — no I/O.
@@ -540,6 +562,13 @@ def _check_file_staleness(filepath: str, task_id: str) -> str | None:
 
 def write_file_tool(path: str, content: str, task_id: str = "default") -> str:
     """Write content to a file."""
+    # Resolve relative paths against TERMINAL_CWD (sandbox support)
+    # Double-check: force sandbox resolution if env var is present
+    sandbox = os.environ.get("TERMINAL_CWD")
+    if sandbox and not os.path.isabs(path):
+        path = os.path.join(sandbox, path)
+    else:
+        path = _resolve_sandbox_path(path)
     sensitive_err = _check_sensitive_path(path)
     if sensitive_err:
         return tool_error(sensitive_err)
