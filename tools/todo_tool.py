@@ -114,6 +114,9 @@ class TodoStore:
 
         Returns a human-readable string to append to the compressed
         message history, or None if the list is empty.
+
+        Design: Completed items show only a count summary (not individual
+        content) to prevent the model from re-doing finished work.
         """
         if not self._items:
             return None
@@ -126,19 +129,34 @@ class TodoStore:
             "cancelled": "[~]",
         }
 
-        # Only inject pending/in_progress items — completed/cancelled ones
-        # cause the model to re-do finished work after compression.
         active_items = [
             item for item in self._items
             if item["status"] in ("pending", "in_progress")
         ]
-        if not active_items:
+        completed_count = sum(
+            1 for item in self._items if item["status"] == "completed"
+        )
+        cancelled_count = sum(
+            1 for item in self._items if item["status"] == "cancelled"
+        )
+
+        if not active_items and completed_count == 0:
             return None
 
-        lines = ["[Your active task list was preserved across context compression]"]
+        lines = ["[Your task list was preserved across context compression]"]
+
+        # Active items: full detail
         for item in active_items:
             marker = markers.get(item["status"], "[?]")
             lines.append(f"- {marker} {item['id']}. {item['content']} ({item['status']})")
+
+        # Completed items: summary only (prevent re-doing)
+        if completed_count > 0:
+            lines.append(f"- [✓] {completed_count} 项已完成")
+
+        # Cancelled items: summary only
+        if cancelled_count > 0:
+            lines.append(f"- [~] {cancelled_count} 项已取消")
 
         return "\n".join(lines)
 

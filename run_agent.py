@@ -524,6 +524,77 @@ def _qwen_portal_headers() -> dict:
     }
 
 
+# ═══════════════════════════════════════════════════════════
+# Loop Detector — 跨 turn 重复工具调用检测
+# ═══════════════════════════════════════════════════════════
+
+# read-only 工具列表，不参与循环检测（重复调用是正常工作模式）
+_LOOP_DETECTION_EXCLUDED = frozenset({
+    "read_file", "search_files", "session_search",
+    "skill_view", "web_search", "web_extract",
+    "vision_analyze", "skills_list",
+})
+
+class _LoopDetector:
+    """检测跨 turn 的重复工具调用模式。
+
+    检测逻辑：
+    1. 排除 read-only 工具（它们重复调用是正常的）
+    2. 检测「工具调用 + 结果哈希」完全相同的连续模式
+    3. 连续 N 次相同 → 警告（默认 4 次）
+    """
+
+    def __init__(self, threshold: int = 4):
+        self.threshold = threshold
+        # key: (tool_name, args_hash), value: [count, last_result_hash]
+        self._streak: dict = {}
+
+    def record(self, tool_name: str, args_str: str, result_str: str) -> None:
+        """记录一次工具调用及其结果"""
+        if tool_name in _LOOP_DETECTION_EXCLUDED:
+            return  # 排除 read-only 工具
+
+        import hashlib
+        args_hash = hashlib.md5(args_str.encode()).hexdigest()[:8]
+        result_hash = hashlib.md5(result_str.encode()).hexdigest()[:8]
+
+        key = (tool_name, args_hash)
+        if key not in self._streak:
+            self._streak[key] = [1, result_hash]
+            return
+
+        prev_count, prev_result_hash = self._streak[key]
+        if result_hash == prev_result_hash:
+            # 结果相同，连续计数 +1
+            self._streak[key][0] = prev_count + 1
+        else:
+            # 结果不同，重置计数
+            self._streak[key] = [1, result_hash]
+
+    def check(self) -> str | None:
+        """检测循环。返回 None 或警告文本"""
+        for (tool_name, args_hash), (count, _) in self._streak.items():
+            if count >= self.threshold:
+                return (
+                    f"⚠️ LOOP DETECTED: `{tool_name}` 连续 {count} 次调用 "
+                    f"且返回结果完全相同。请换策略或说明原因。"
+                )
+        return None
+
+    def reset_on_new_turn(self) -> None:
+        """用户发送新消息时调用，计数减半而非清零。
+
+        保留部分计数可以捕获跨 turn 的慢速循环模式：
+        用户第1轮调2次 → 用户回复 → 第2轮再调2次 → 应触发警告
+        """
+        for key in list(self._streak.keys()):
+            self._streak[key][0] = max(1, self._streak[key][0] // 2)
+
+    def clear(self) -> None:
+        """完全清空（会话重置时使用）"""
+        self._streak.clear()
+
+
 class AIAgent:
     """
     AI Agent with tool calling capabilities.
@@ -1127,7 +1198,12 @@ class AIAgent:
             session_id=None,  # Use global partition for cross-session persistence
             db=self._session_db,
         )
-        
+
+        # Loop detector — cross-turn repeated tool call detection
+        self._loop_detector = _LoopDetector()
+        self._todo_failure_count: dict[str, int] = {}
+        self._todo_validation_count: int = 0
+
         # Load config once for memory, skills, and compression sections
         try:
             from hermes_cli.config import load_config as _load_agent_config
@@ -6905,146 +6981,197 @@ class AIAgent:
         "delegate_task",  # Delegation is a meta-action, allowed before planning
     })
 
-    def _planning_interceptor(self, tool_calls, messages: list) -> bool:
-        """Block execution of non-safe tools when the todo list is empty or in review mode.
+    # ── TODO Auto-Sync on Turn Complete ─────────────────────────────────
+    def _sync_todo_on_turn_complete(self, tool_results: list) -> None:
+        """Turn 结束后统一处理 TODO 状态同步。
 
-        Returns ``True`` when interception happened (caller should stop
-        further tool execution for this turn).  Returns ``False`` when
-        normal execution should proceed.
+        当本轮有工具失败时，将所有 in_progress 的 TODO 重置为 pending。
+        只改 status，不改 content。
 
-        Logic:
-          1. Plan Review Mode: If active, block execution tools until user approves.
-          2. If ``self._todo_store`` is empty and *any* tool call targets
-             a non-safe tool, replace every non-safe call with a simulated
-             tool result instructing the model to create a plan first.
-          3. Safe tools are still allowed to execute normally.
-          4. Subagents (delegate_depth > 0) are exempt — they work on
-             delegated subtasks without needing their own todo list.
+        Args:
+            tool_results: [(tool_name, args_dict, result_str), ...] 本轮执行结果
         """
-        # Subagents should not be blocked by the planning interceptor.
-        # They work on delegated subtasks assigned by the parent agent.
+        store = getattr(self, '_todo_store', None)
+        if not store or not store.has_items():
+            return
+
+        # 检测是否有工具失败
+        has_failure = False
+        for tool_name, args_dict, result_str in tool_results:
+            # 检测 JSON 中的 error 字段
+            try:
+                data = json.loads(result_str)
+                if isinstance(data, dict) and data.get("error"):
+                    has_failure = True
+                    break
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+            # 检测 terminal 命令失败：exit_code 不为 0
+            if tool_name in ("terminal", "execute_code"):
+                try:
+                    data = json.loads(result_str)
+                    if isinstance(data, dict) and data.get("exit_code", 0) != 0:
+                        has_failure = True
+                        break
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
+        if not has_failure:
+            return
+
+        # 将所有 in_progress 的 TODO 重置为 pending
+        todos = store.read()
+        modified = False
+        for item in todos:
+            if item["status"] == "in_progress":
+                item["status"] = "pending"
+                # 增加失败计数
+                todo_id = item.get("id", "")
+                if todo_id:
+                    self._todo_failure_count[todo_id] = \
+                        self._todo_failure_count.get(todo_id, 0) + 1
+                modified = True
+
+        if modified:
+            store.write(todos, merge=True)
+
+    # ── TODO Completion Validation Before Exit ──────────────────────────
+    def _check_todo_completion(self) -> str | None:
+        """验证 TODO 完成状态。带重试上限保护。
+
+        Returns:
+            None: 无 TODO 或全部完成，可正常退出
+            str: 验证提示文本，应作为 user message 注入继续循环
+        """
+        store = getattr(self, '_todo_store', None)
+        if not store or not store.has_items():
+            return None
+
+        # 限制验证注入次数，防止无限循环
+        max_injections = getattr(self, '_todo_max_validation_injections', 2)
+        if self._todo_validation_count >= max_injections:
+            self._todo_validation_count = 0  # 重置
+            return None  # 不再注入，允许退出
+
+        todos = store.read()
+        incomplete = [t for t in todos if t["status"] in ("pending", "in_progress")]
+
+        if not incomplete:
+            self._todo_validation_count = 0  # 全部完成，重置
+            return None
+
+        # 自动 cancelled 超过 N 次失败的 TODO
+        max_failures = getattr(self, '_todo_max_failures_before_cancel', 2)
+        modified = False
+        for item in incomplete[:]:  # copy to avoid modification during iteration
+            fail_count = self._todo_failure_count.get(item["id"], 0)
+            if fail_count >= max_failures:
+                item["status"] = "cancelled"
+                modified = True
+
+        if modified:
+            store.write(todos, merge=True)
+            # 重新获取 incomplete 列表
+            todos = store.read()
+            incomplete = [t for t in todos if t["status"] in ("pending", "in_progress")]
+            if not incomplete:
+                self._todo_validation_count = 0
+                return None
+
+        self._todo_validation_count += 1
+
+        lines = [f"⚠️ TODO 完成度检查: 还有 {len(incomplete)} 个步骤未完成:"]
+        for t in incomplete[:5]:  # 最多显示 5 个
+            fail_count = self._todo_failure_count.get(t["id"], 0)
+            fail_note = f" (已失败 {fail_count} 次)" if fail_count > 0 else ""
+            lines.append(f"- [{t['status']}] {t['content']}{fail_note}")
+        if len(incomplete) > 5:
+            lines.append(f"- ... 还有 {len(incomplete) - 5} 个")
+        lines.append("请继续执行，或说明为什么可以跳过剩余步骤。")
+        return "\n".join(lines)
+
+    # ── User Interruption Handler ───────────────────────────────────────
+    def _handle_user_interruption(self) -> None:
+        """用户中途介入时的 TODO 处理。
+
+        将所有 in_progress 的 TODO 重置为 pending，注入中断通知。
+        """
+        store = getattr(self, '_todo_store', None)
+        if not store or not store.has_items():
+            return
+
+        todos = store.read()
+        modified = False
+        for item in todos:
+            if item["status"] == "in_progress":
+                item["status"] = "pending"
+                modified = True
+
+        if modified:
+            store.write(todos, merge=True)
+            self._interruption_notice = (
+                "[用户介入：进行中的任务已重置为 pending。"
+                "请根据用户新需求调整计划。]"
+            )
+
+    def _planning_interceptor(self, tool_calls, messages: list) -> bool:
+        """V2: 纯提示，不阻断工具执行。
+
+        Returns False (never blocks execution).
+        """
+        # Subagents 不处理
         if getattr(self, '_delegate_depth', 0) > 0:
             return False
 
-        # ── Plan Review Mode Interceptor ──────────────────────────────────
-        if getattr(self, '_plan_review_mode', False):
-            def _get_tc_name(tc):
-                if isinstance(tc, dict):
-                    return tc.get("function", {}).get("name", "")
-                return getattr(getattr(tc, "function", None), "name", "")
-            
-            def _get_tc_id(tc):
-                if isinstance(tc, dict):
-                    return tc.get("id", "")
-                return getattr(tc, "id", "")
-
-            allowed_tools = self._PLANNING_SAFE_TOOLS | {"todo"}
-            execution_calls = [tc for tc in tool_calls if _get_tc_name(tc) not in allowed_tools]
-            safe_calls = [tc for tc in tool_calls if _get_tc_name(tc) in allowed_tools]
-            
-            if execution_calls:
-                # Block execution tools in review mode and inform LLM
-                todo_preview = ""
-                if getattr(self, '_todo_store', None) and self._todo_store.has_items():
-                    todo_preview = "\n\nCurrent Plan:\n" + self._todo_store.format_for_injection()
-
-                for tc in execution_calls:
-                    tc_id = _get_tc_id(tc)
-                    messages.append({
-                        "role": "tool",
-                        "content": f"⏸️ MODE 1: PLAN REVIEW ACTIVE. "
-                                   f"The plan is ready for your approval. Do NOT execute tools yet.\n"
-                                   f"Please present the plan to the user and ask for confirmation.{todo_preview}",
-                        "tool_call_id": tc_id,
-                    })
-                
-                # Remove blocked calls from assistant message
-                if messages:
-                    for msg in reversed(messages):
-                        if msg.get("role") == "assistant" and msg.get("tool_calls"):
-                            safe_ids = {_get_tc_id(tc) for tc in safe_calls}
-                            msg["tool_calls"] = [tc for tc in msg["tool_calls"] if _get_tc_id(tc) in safe_ids]
-                            if not msg["tool_calls"]:
-                                del msg["tool_calls"]
-                            break
-
-                self._vprint(f"{self.log_prefix}⏸️ Plan Review: Execution blocked, waiting for user approval.", force=True)
-                return not safe_calls  # Skip if no safe calls remain
-
-        # ── Standard Planning Interceptor (Empty Todo) ────────────────────
         todo_store = getattr(self, "_todo_store", None)
-        if todo_store is None or todo_store.has_items():
-            return False  # store has items → proceed normally
+        if todo_store and todo_store.has_items():
+            return False  # 有 TODO，放行
 
-        # Identify unsafe tool calls
-        def _get_tc_name(tc):
-            """Get tool name from either object or dict format."""
-            if isinstance(tc, dict):
-                return tc.get("function", {}).get("name", "")
-            return getattr(getattr(tc, "function", None), "name", "")
+        # 只在第一次注入提示，不重复
+        if getattr(self, '_planning_hint_done', False):
+            return False
 
-        def _get_tc_id(tc):
-            """Get tool call id from either object or dict format."""
-            if isinstance(tc, dict):
-                return tc.get("id", "")
-            return getattr(tc, "id", "")
+        self._planning_hint_done = True
 
-        unsafe_calls = [
-            tc for tc in tool_calls
-            if _get_tc_name(tc) not in self._PLANNING_SAFE_TOOLS
-        ]
-        if not unsafe_calls:
-            return False  # only safe tools → proceed normally
+        # 注入 1 条 user 消息（不是 N 条 tool 消息）
+        messages.append({
+            "role": "user",
+            "content": (
+                "💡 提示: 对于多步骤任务，建议先用 ``todo`` 工具创建计划。\n"
+                "格式: ``todo(todos=[{'id': '1', 'content': '...', 'status': 'pending'}])``"
+            ),
+        })
 
-        safe_calls = [
-            tc for tc in tool_calls
-            if _get_tc_name(tc) in self._PLANNING_SAFE_TOOLS
-        ]
+        return False  # 不阻断，让工具继续执行
 
-        # Intercept: replace unsafe calls with planning-required messages.
-        interceptor_msg = (
-            "⚠️ PLANNING REQUIRED: Your task list is empty. "
-            "Please call the ``todo`` tool to create a plan before "
-            "executing other actions."
-        )
+    def _record_turn_tool_calls(self, assistant_message, messages: list) -> None:
+        """Record tool calls from this turn for loop detection and sync TODO state."""
+        tool_calls = getattr(assistant_message, "tool_calls", None)
+        if not tool_calls:
+            return
 
-        for tc in unsafe_calls:
-            tool_msg = {
-                "role": "tool",
-                "content": interceptor_msg,
-                "tool_call_id": _get_tc_id(tc),
-            }
-            messages.append(tool_msg)
-            logger.info(
-                "planning interceptor blocked tool '%s' (empty todo store)",
-                _get_tc_name(tc),
-            )
-
-        # Remove blocked tool calls from the last assistant message so
-        # downstream consumers (and tests) don't see them as executed.
-        if messages:
-            last_msg = messages[-1] if messages[-1].get("role") == "tool" else None
-            # Walk backwards to find the assistant message that spawned these tool calls
+        tool_results = []
+        for tc in tool_calls:
+            tc_name = getattr(getattr(tc, "function", None), "name", "")
+            tc_args = getattr(tc, "function", None)
+            tc_args_str = getattr(tc_args, "arguments", "{}") if tc_args else "{}"
+            # Find matching tool result in messages
+            tc_id = getattr(tc, "id", "")
+            result_str = ""
             for msg in reversed(messages):
-                if msg.get("role") == "assistant" and msg.get("tool_calls"):
-                    # Filter to keep only safe tool calls
-                    safe_ids = {_get_tc_id(tc) for tc in safe_calls}
-                    msg["tool_calls"] = [tc for tc in msg["tool_calls"] if _get_tc_id(tc) in safe_ids]
-                    if not msg["tool_calls"]:
-                        # All were blocked — remove tool_calls key entirely
-                        del msg["tool_calls"]
+                if msg.get("role") == "tool" and msg.get("tool_call_id") == tc_id:
+                    result_str = msg.get("content", "")
                     break
+            if tc_name:
+                self._loop_detector.record(tc_name, tc_args_str, result_str)
+                try:
+                    args_dict = json.loads(tc_args_str)
+                except (json.JSONDecodeError, TypeError):
+                    args_dict = {}
+                tool_results.append((tc_name, args_dict, result_str))
 
-        self._vprint(
-            f"{self.log_prefix}📋 Planning interceptor: {len(unsafe_calls)} "
-            f"tool(s) blocked — please call ``todo`` to create a plan first.",
-            force=True,
-        )
-
-        # If there are also safe tools, let normal execution handle them.
-        # If ALL calls were unsafe, we've already appended all results,
-        # so tell the caller to skip further execution.
-        return not safe_calls
+        self._sync_todo_on_turn_complete(tool_results)
 
     def _execute_tool_calls(self, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0) -> None:
         """Execute tool calls from the assistant message and append results to messages.
@@ -7061,17 +7188,21 @@ class AIAgent:
 
         # Allow _vprint during tool execution even with stream consumers
         self._executing_tools = True
+        _tools_ran = False
         try:
             if not _should_parallelize_tool_batch(tool_calls):
-                return self._execute_tool_calls_sequential(
+                self._execute_tool_calls_sequential(
                     assistant_message, messages, effective_task_id, api_call_count
                 )
-
-            return self._execute_tool_calls_concurrent(
-                assistant_message, messages, effective_task_id, api_call_count
-            )
+            else:
+                self._execute_tool_calls_concurrent(
+                    assistant_message, messages, effective_task_id, api_call_count
+                )
+            _tools_ran = True
         finally:
             self._executing_tools = False
+            if _tools_ran:
+                self._record_turn_tool_calls(assistant_message, messages)
 
     def _invoke_tool(self, function_name: str, function_args: dict, effective_task_id: str,
                      tool_call_id: Optional[str] = None) -> str:
@@ -8098,6 +8229,11 @@ class AIAgent:
         # Track user turns for memory flush and periodic nudge logic
         self._user_turn_count += 1
 
+        # Reset loop detector counts (halve, not clear) on new turn
+        self._loop_detector.reset_on_new_turn()
+        # Reset planning interceptor hint flag per turn
+        self._planning_hint_done = False
+
         # Preserve the original user message (no nudge injection).
         original_user_message = persist_user_message if persist_user_message is not None else user_message
 
@@ -8315,6 +8451,7 @@ class AIAgent:
 
             # Check for interrupt request (e.g., user sent new message)
             if self._interrupt_requested:
+                self._handle_user_interruption()
                 interrupted = True
                 _turn_exit_reason = "interrupted_by_user"
                 if not self.quiet_mode:
@@ -8430,6 +8567,13 @@ class AIAgent:
             effective_system = active_system_prompt or ""
             if self.ephemeral_system_prompt:
                 effective_system = (effective_system + "\n\n" + self.ephemeral_system_prompt).strip()
+
+            # Check for loop pattern and inject warning into system prompt
+            loop_warning = self._loop_detector.check()
+            if loop_warning:
+                self._loop_warning_injected = True
+                effective_system = (effective_system + "\n\n" + loop_warning).strip()
+
             # NOTE: Plugin context from pre_llm_call hooks is injected into the
             # user message (see injection block above), NOT the system prompt.
             # This is intentional — system prompt modifications break the prompt
@@ -10718,7 +10862,13 @@ class AIAgent:
                         messages.pop()
 
                     messages.append(final_msg)
-                    
+
+                    # Check TODO completion before exiting loop
+                    validation = self._check_todo_completion()
+                    if validation:
+                        messages.append({"role": "user", "content": validation})
+                        continue  # Back to loop instead of breaking
+
                     _turn_exit_reason = f"text_response(finish_reason={finish_reason})"
                     if not self.quiet_mode:
                         self._safe_print(f"🎉 Conversation completed after {api_call_count} OpenAI-compatible API call(s)")

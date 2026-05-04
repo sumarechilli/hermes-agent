@@ -175,11 +175,14 @@ def test_format_for_injection():
     assert text is not None
     assert "[>]" in text  # in_progress marker
     assert "[ ]" in text  # pending marker
-    assert "[x]" not in text  # completed should not appear
+    assert "[x]" not in text  # completed should not appear as individual items
 
-    # All completed → no injection
+    # All completed → shows summary only (v2 behavior)
     store.write([{"id": "1", "content": "All done", "status": "completed"}])
-    assert store.format_for_injection() is None
+    text = store.format_for_injection()
+    assert text is not None
+    assert "1 项已完成" in text
+    assert "All done" not in text  # content should NOT appear
     print("  [PASS] test_format_for_injection")
 
 
