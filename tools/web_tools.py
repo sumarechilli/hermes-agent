@@ -88,7 +88,7 @@ def _get_backend() -> str:
     keys manually without running setup.
     """
     configured = (_load_web_config().get("backend") or "").lower().strip()
-    if configured in ("parallel", "firecrawl", "tavily", "exa"):
+    if configured in ("parallel", "firecrawl", "tavily", "exa", "duckduckgo"):
         return configured
 
     # Fallback for manual / legacy config — pick the highest-priority
@@ -99,6 +99,7 @@ def _get_backend() -> str:
         ("parallel", _has_env("PARALLEL_API_KEY")),
         ("tavily", _has_env("TAVILY_API_KEY")),
         ("exa", _has_env("EXA_API_KEY")),
+        ("duckduckgo", True),  # always available — free, no API key needed
     )
     for backend, available in backend_candidates:
         if available:
@@ -117,6 +118,8 @@ def _is_backend_available(backend: str) -> bool:
         return check_firecrawl_api_key()
     if backend == "tavily":
         return _has_env("TAVILY_API_KEY")
+    if backend == "duckduckgo":
+        return True  # always available
     return False
 
 # ─── Firecrawl Client ────────────────────────────────────────────────────────
@@ -955,6 +958,113 @@ def _exa_extract(urls: List[str]) -> List[Dict[str, Any]]:
     return results
 
 
+# ─── Jina Reader (free, no API key) ───────────────────────────────────────────
+
+def _jina_read_url(url: str) -> dict:
+    """Read a web page using Jina Reader (r.jina.ai) — free, no API key needed.
+
+    Returns markdown content from the page.
+    """
+    import httpx
+    from tools.interrupt import is_interrupted
+    if is_interrupted():
+        return {"url": url, "error": "Interrupted", "title": ""}
+
+    logger.info("Jina Reader: fetching %s", url)
+
+    try:
+        resp = httpx.get(
+            f"https://r.jina.ai/{url}",
+            headers={"Accept": "text/plain", "X-With-Links-Summary": "true"},
+            timeout=30,
+            follow_redirects=True,
+        )
+        resp.raise_for_status()
+        text = resp.text.strip()
+
+        # Parse title from the beginning of the response
+        title = ""
+        content = text
+        if text.startswith("Title:"):
+            lines = text.split("\n", 2)
+            title = lines[1].strip()
+            content = lines[2] if len(lines) > 2 else ""
+
+        return {
+            "url": url,
+            "title": title,
+            "content": content,
+            "raw_content": content,
+            "metadata": {"sourceURL": url, "title": title},
+        }
+    except httpx.HTTPStatusError as e:
+        return {"url": url, "error": f"HTTP {e.response.status_code}: {e.response.text[:200]}", "title": ""}
+    except Exception as e:
+        return {"url": url, "error": f"Jina Reader failed: {e}", "title": ""}
+
+
+def web_read_tool(urls: list) -> str:
+    """Read web page content using Jina Reader (free, no API key needed).
+
+    Args:
+        urls (list): List of URLs to read (max 5).
+
+    Returns:
+        str: JSON string with page content in markdown format.
+    """
+    from tools.registry import tool_error
+    from tools.interrupt import is_interrupted
+    if is_interrupted():
+        return tool_error("Interrupted", success=False)
+
+    if not isinstance(urls, list) or not urls:
+        return json.dumps({"success": False, "error": "urls must be a non-empty list"})
+
+    urls = urls[:5]  # max 5 URLs
+    results = []
+    for url in urls:
+        results.append(_jina_read_url(url))
+
+    return json.dumps({"success": True, "data": results}, indent=2, ensure_ascii=False)
+
+
+# ─── DuckDuckGo Search ────────────────────────────────────────────────────────
+
+def _duckduckgo_search(query: str, limit: int = 5) -> dict:
+    """Search using DuckDuckGo (free, no API key needed) and return results."""
+    from tools.interrupt import is_interrupted
+    if is_interrupted():
+        return {"error": "Interrupted", "success": False}
+
+    logger.info("DuckDuckGo search: '%s' (limit=%d)", query, limit)
+
+    try:
+        import warnings
+        warnings.filterwarnings("ignore", category=RuntimeWarning)
+
+        from duckduckgo_search import DDGS
+        with DDGS(timeout=15) as ddgs:
+            raw_results = list(ddgs.text(query, max_results=limit))
+    except ImportError:
+        return {
+            "success": False,
+            "error": "duckduckgo-search not installed. Run: uv pip install duckduckgo-search"
+        }
+    except Exception as e:
+        return {"success": False, "error": f"DuckDuckGo search failed: {e}"}
+
+    web_results = []
+    for i, r in enumerate(raw_results):
+        web_results.append({
+            "url": r.get("href", ""),
+            "title": r.get("title", ""),
+            "description": r.get("body", ""),
+            "position": i + 1,
+        })
+
+    return {"success": True, "data": {"web": web_results}}
+
+
 # ─── Parallel Search & Extract Helpers ────────────────────────────────────────
 
 def _parallel_search(query: str, limit: int = 5) -> dict:
@@ -1110,6 +1220,15 @@ def web_search_tool(query: str, limit: int = 5) -> str:
                 "include_images": False,
             })
             response_data = _normalize_tavily_search_results(raw)
+            debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
+            result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
+            debug_call_data["final_response_size"] = len(result_json)
+            _debug.log_call("web_search_tool", debug_call_data)
+            _debug.save()
+            return result_json
+
+        if backend == "duckduckgo":
+            response_data = _duckduckgo_search(query, limit)
             debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
             result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
             debug_call_data["final_response_size"] = len(result_json)
@@ -1921,9 +2040,9 @@ def check_firecrawl_api_key() -> bool:
 def check_web_api_key() -> bool:
     """Check whether the configured web backend is available."""
     configured = _load_web_config().get("backend", "").lower().strip()
-    if configured in ("exa", "parallel", "firecrawl", "tavily"):
+    if configured in ("exa", "parallel", "firecrawl", "tavily", "duckduckgo"):
         return _is_backend_available(configured)
-    return any(_is_backend_available(backend) for backend in ("exa", "parallel", "firecrawl", "tavily"))
+    return any(_is_backend_available(backend) for backend in ("exa", "parallel", "firecrawl", "tavily", "duckduckgo"))
 
 
 def check_auxiliary_model() -> bool:
@@ -2096,5 +2215,31 @@ registry.register(
     requires_env=_web_requires_env(),
     is_async=True,
     emoji="📄",
+    max_result_size_chars=100_000,
+)
+
+WEB_READ_SCHEMA = {
+    "name": "web_read",
+    "description": "Read the full content of web page URLs using Jina Reader. Free, no API key needed. Returns page content in clean markdown format. Works with most websites including those behind Cloudflare (StackOverflow, Medium, etc.). Max 5 URLs per call.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "urls": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "List of URLs to read (max 5 per call)",
+                "maxItems": 5
+            }
+        },
+        "required": ["urls"]
+    }
+}
+
+registry.register(
+    name="web_read",
+    toolset="web",
+    schema=WEB_READ_SCHEMA,
+    handler=lambda args, **kw: web_read_tool(args.get("urls", [])[:5] if isinstance(args.get("urls"), list) else []),
+    emoji="📖",
     max_result_size_chars=100_000,
 )
